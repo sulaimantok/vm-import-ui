@@ -74,8 +74,11 @@ cd frontend && npx react-scripts test --watchAll=false
 ## Important Patterns
 
 - CRDs are accessed via unstructured dynamic client, not typed clients
-- Creating a VmwareSource or ForkliftProvider also creates an associated Kubernetes Secret; deletion removes both
-- Forklift plan creation creates NetworkMap + StorageMap + Plan CRs in a single API call; deletion cleans up all three
+- Creating a VmwareSource, OvaSource or Forklift Provider also creates a Secret labelled `app.kubernetes.io/managed-by: vm-import-ui`. Deleting the source removes the Secret only if all of these hold (`pkg/delete_cleanup.go`), otherwise it is kept and the reason is logged:
+  - It is in the source's namespace and has that label. Secrets from older versions have no `managed-by` label; they qualify by their exact generated name (`<name>-credentials`, `<name>-ova-credentials`, `<name>-secret`).
+  - No other VmwareSource, OvaSource or Forklift Provider in any namespace references it. If one of those lists cannot be read, the Secret is kept; a CRD that is not installed counts as an empty list.
+- Deleting a VmwareSource, OvaSource, Forklift Provider or Forklift Plan is limited to the UID that was read first. If the object was replaced by a new one with the same name, the API returns 409 and deletes nothing. This does not cover a source or Migration created after the lists were read: it is not seen by the check.
+- Forklift plan creation creates NetworkMap + StorageMap + Plan CRs in a single API call; deletion cleans up all three and the plan's Migrations
 - Version detection reads `harvesterhci.io/v1beta1` settings to enable v1.6+ features (advanced power ops, disk bus type, preflight checks)
 - Three UI themes (light, suse, dark) via CSS custom properties in `frontend/src/index.css`
 
@@ -174,9 +177,9 @@ spec:
 ### Atomic Create/Delete Pattern
 
 - **Create Plan API**: Creates NetworkMap + StorageMap + Plan in one call; rolls back on failure
-- **Delete Plan API**: Deletes Plan + NetworkMap + StorageMap + associated Migration CR
+- **Delete Plan API**: Returns 409 while a Migration that references the plan has not reached `Succeeded`, `Failed` or `Canceled`. Otherwise deletes the Plan, then its Migrations, NetworkMap and StorageMap. Deletes nothing if the Migrations cannot be listed. Everything after the Plan is best-effort: if a Migration or map cannot be deleted, the API still returns 204 and logs a warning, and the object stays behind. Forklift v2.9 and later also garbage-collects Migrations through an ownerReference to the Plan
 - **Create Provider API**: Creates Secret + Provider CR; rolls back Secret on Provider failure
-- **Delete Provider API**: Deletes Provider CR + associated Secret
+- **Delete Provider API**: Deletes the Provider CR, and its Secret under the rules in Important Patterns
 
 ### Plan Generation Constraints & Known Bugs
 

@@ -471,3 +471,279 @@ describe('Create plan wizard: destination VM name conflict', () => {
         expect(screen.getByText(/Go back to Configuration and choose a different namespace/)).toBeInTheDocument();
     });
 });
+
+const reply = (status, body) => Promise.resolve({
+    ok: status < 400,
+    status,
+    json: () => Promise.resolve(body),
+    text: () => Promise.resolve(JSON.stringify(body)),
+});
+
+// The app reloads the plans once Forklift availability is known, so wait for that too.
+const renderSettled = async () => {
+    render(<App />);
+    await act(() => new Promise(resolve => setTimeout(resolve, 0)));
+};
+
+describe('Deleting a resource', () => {
+    const cases = [
+        {
+            label: 'VMIC plan',
+            path: '/api/v1/plans',
+            item: { spec: { virtualMachineName: 'vm' } },
+        },
+        {
+            label: 'vCenter source',
+            path: '/api/v1/harvester/vmwaresources',
+            item: { spec: { endpoint: 'https://vc/sdk', dc: 'dc1' } },
+            tab: 'vCenter Sources',
+        },
+        {
+            label: 'OVA source',
+            path: '/api/v1/harvester/ovasources',
+            item: { spec: { url: 'http://files/vm.ova' } },
+            tab: 'OVA Sources',
+        },
+        {
+            label: 'Forklift provider',
+            path: '/api/v1/forklift/providers',
+            item: { spec: { type: 'vsphere', url: 'https://vc/sdk' } },
+            tab: 'vCenter Sources',
+            forklift: true,
+        },
+        {
+            label: 'Forklift plan',
+            path: '/api/v1/forklift/plans',
+            item: { spec: { vms: [], provider: {}, map: {} } },
+            forklift: true,
+        },
+    ];
+
+    // onDelete answers the DELETE. The item leaves the list on success, or always with `removes`.
+    const openDialog = async ({ path, item, tab, forklift }, onDelete, { removes = false } = {}) => {
+        jest.spyOn(console, 'error').mockImplementation(() => {});
+        let items = [{ metadata: { name: 'item-1', namespace: 'ns-1', uid: 'uid-1' }, ...item }];
+        global.fetch = jest.fn((url, options) => {
+            if (options?.method === 'DELETE') {
+                if (removes) items = [];
+                return onDelete().then((res) => {
+                    if (res.ok) items = [];
+                    return res;
+                });
+            }
+            if (url === path) return reply(200, items);
+            if (url.includes('/forklift/availability')) return reply(200, { available: true });
+            if (url.includes('/capabilities')) return reply(200, { harvesterVersion: 'v1.6.0' });
+            return reply(200, []);
+        });
+        await renderSettled();
+        if (tab) fireEvent.click(screen.getByText(tab));
+        if (forklift) fireEvent.click(await screen.findByText('Forklift'));
+        const trigger = await screen.findByTitle('Delete');
+        trigger.focus();
+        fireEvent.click(trigger);
+        return trigger;
+    };
+
+    const confirmDelete = async (testCase, onDelete, options) => {
+        await openDialog(testCase, onDelete, options);
+        fireEvent.click(screen.getByText('Delete'));
+        await waitFor(() => expect(global.fetch).toHaveBeenCalledWith(`${testCase.path}/ns-1/item-1`, { method: 'DELETE' }));
+    };
+
+    describe.each(cases)('$label', (testCase) => {
+        test('closes the dialog and refreshes the list on success', async () => {
+            await confirmDelete(testCase, () => reply(204, null));
+            await waitFor(() => expect(screen.queryByText('Confirm Deletion')).not.toBeInTheDocument());
+            await waitFor(() => expect(screen.queryByTitle('Delete')).not.toBeInTheDocument());
+            expect(screen.getByRole('heading', { level: 1 })).toHaveFocus();
+        });
+
+        test('keeps the dialog open and shows why the server refused', async () => {
+            await confirmDelete(testCase, () => reply(500, { error: 'admission webhook denied the request' }));
+            expect(await screen.findByRole('alert')).toHaveTextContent('Delete failed: admission webhook denied the request');
+            expect(screen.getByText('Confirm Deletion')).toBeInTheDocument();
+            expect(screen.getByTitle('Delete')).toBeInTheDocument();
+        });
+
+        test('reloads the list when the item is already gone', async () => {
+            const gone = () => reply(404, { error: 'item-1 not found' });
+            await confirmDelete(testCase, gone, { removes: true });
+            expect(await screen.findByRole('alert')).toHaveTextContent('Delete failed: item-1 not found');
+            await waitFor(() => expect(screen.queryByTitle('Delete')).not.toBeInTheDocument());
+            fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+            expect(screen.getByRole('heading', { level: 1 })).toHaveFocus();
+        });
+
+        test('reloads the list when closed after a failure', async () => {
+            const lost = () => Promise.reject(new TypeError('Failed to fetch'));
+            await confirmDelete(testCase, lost, { removes: true });
+            await screen.findByRole('alert');
+            expect(screen.getByTitle('Delete')).toBeInTheDocument();
+            fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+            expect(screen.queryByText('Confirm Deletion')).not.toBeInTheDocument();
+            await waitFor(() => expect(screen.queryByTitle('Delete')).not.toBeInTheDocument());
+            expect(screen.getByRole('heading', { level: 1 })).toHaveFocus();
+        });
+
+        test('keeps the dialog open on a network error', async () => {
+            await confirmDelete(testCase, () => Promise.reject(new TypeError('Failed to fetch')));
+            expect(await screen.findByRole('alert')).toHaveTextContent('Delete failed: Failed to fetch');
+            expect(screen.getByText('Confirm Deletion')).toBeInTheDocument();
+            expect(screen.getByTitle('Delete')).toBeInTheDocument();
+        });
+    });
+
+    test('a failed delete can be retried, and the button is disabled while it runs', async () => {
+        let finish;
+        const answers = [
+            () => reply(500, { error: 'try again' }),
+            () => new Promise((resolve) => { finish = () => resolve({ ok: true, status: 204 }); }),
+        ];
+        await confirmDelete(cases[0], () => answers.shift()());
+        await screen.findByRole('alert');
+        fireEvent.click(screen.getByText('Delete'));
+        expect(screen.getByRole('button', { name: 'Deleting...' })).toBeDisabled();
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+        await act(async () => finish());
+        expect(screen.queryByText('Confirm Deletion')).not.toBeInTheDocument();
+    });
+
+    test('focus starts on Cancel, Tab stays inside, and Escape returns it to the trigger', async () => {
+        const trigger = await openDialog(cases[0]);
+        const cancel = screen.getByRole('button', { name: 'Cancel' });
+        const confirm = screen.getByText('Delete');
+        expect(cancel).toHaveFocus();
+        fireEvent.keyDown(cancel, { key: 'Tab', shiftKey: true });
+        expect(confirm).toHaveFocus();
+        fireEvent.keyDown(confirm, { key: 'Tab' });
+        expect(cancel).toHaveFocus();
+        cancel.blur();
+        fireEvent.keyDown(document.body, { key: 'Tab' });
+        expect(cancel).toHaveFocus();
+        fireEvent.keyDown(cancel, { key: 'Escape' });
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+        expect(trigger).toHaveFocus();
+    });
+
+    test('focus stays on the trigger when its row survives the reload after a refused delete', async () => {
+        const trigger = await openDialog(cases[0], () => reply(500, { error: 'denied' }));
+        fireEvent.click(screen.getByText('Delete'));
+        await screen.findByRole('alert');
+        fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+        await act(() => new Promise(resolve => setTimeout(resolve, 0)));
+        expect(trigger).toHaveFocus();
+    });
+
+    test('a later refresh does not take the focus from another control', async () => {
+        const trigger = await openDialog(cases[0]);
+        fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+        const refresh = screen.getByTitle('Refresh Now');
+        refresh.focus();
+        global.fetch = jest.fn(() => reply(200, []));
+        fireEvent.click(refresh);
+        await waitFor(() => expect(trigger).not.toBeInTheDocument());
+        expect(refresh).toHaveFocus();
+    });
+
+    test('a very long error is cut short and scrolls inside the dialog', async () => {
+        await confirmDelete(cases[0], () => reply(500, { error: 'x'.repeat(5000) }));
+        const alert = await screen.findByRole('alert');
+        expect(alert.textContent).toBe(`Delete failed: ${'x'.repeat(500)}...`);
+        expect(alert).toHaveClass('max-h-40', 'overflow-y-auto');
+        screen.getByText('Delete').focus();
+        fireEvent.keyDown(screen.getByText('Delete'), { key: 'Tab' });
+        expect(alert).toHaveFocus();
+    });
+
+    test('Escape is ignored while deleting, and focus returns to Cancel after a failure', async () => {
+        let fail;
+        await confirmDelete(cases[0], () => new Promise((_, reject) => { fail = () => reject(new Error('timeout')); }));
+        const dialog = screen.getByRole('dialog');
+        expect(dialog).toHaveFocus();
+        fireEvent.keyDown(dialog, { key: 'Tab' });
+        fireEvent.keyDown(dialog, { key: 'Escape' });
+        expect(dialog).toBeInTheDocument();
+        expect(dialog).toHaveFocus();
+        await act(async () => fail());
+        expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    });
+});
+
+describe('VMIC plan list', () => {
+    let answerPlans;
+    const mockPlans = (answer) => {
+        jest.spyOn(console, 'error').mockImplementation(() => {});
+        answerPlans = answer;
+        global.fetch = jest.fn((url) => {
+            if (url === '/api/v1/plans') return answerPlans();
+            return reply(200, url.includes('/availability') ? { available: false } : []);
+        });
+    };
+    const plan = { metadata: { name: 'plan-1', namespace: 'ns-1', uid: 'u1' }, spec: { virtualMachineName: 'vm' } };
+    const empty = 'No migration plans found.';
+
+    test('says it is loading before the first answer', async () => {
+        mockPlans(() => new Promise(() => {}));
+        await renderSettled();
+        expect(screen.getByText('Loading plans...')).toBeInTheDocument();
+        expect(screen.queryByText(empty)).not.toBeInTheDocument();
+    });
+
+    test('an empty list is not an error', async () => {
+        mockPlans(() => reply(200, []));
+        await renderSettled();
+        expect(await screen.findByText(empty)).toBeInTheDocument();
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    test.each([
+        ['an HTTP error', () => reply(500, { error: 'plans is forbidden' }), 'plans is forbidden'],
+        ['a network error', () => Promise.reject(new TypeError('Failed to fetch')), 'Failed to fetch'],
+    ])('%s is shown instead of the empty message, and Retry reloads', async (_, failure, message) => {
+        mockPlans(failure);
+        await renderSettled();
+        expect(await screen.findByRole('alert')).toHaveTextContent(`Could not load migration plans: ${message}`);
+        expect(screen.queryByText(empty)).not.toBeInTheDocument();
+        answerPlans = () => reply(200, [plan]);
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+        expect(await screen.findByText('plan-1')).toBeInTheDocument();
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    test('a failed refresh keeps the last list and says so', async () => {
+        mockPlans(() => reply(200, [plan]));
+        await renderSettled();
+        expect(screen.getByText('plan-1')).toBeInTheDocument();
+        answerPlans = () => reply(500, { error: 'timeout' });
+        fireEvent.click(screen.getByTitle('Refresh Now'));
+        expect(await screen.findByRole('alert')).toHaveTextContent('from the last successful load');
+        expect(screen.getByText('plan-1')).toBeInTheDocument();
+    });
+
+    test('an older failure does not replace a newer list', async () => {
+        mockPlans(() => reply(200, []));
+        await renderSettled();
+        let failOld;
+        answerPlans = () => new Promise((_, reject) => { failOld = () => reject(new Error('timeout')); });
+        fireEvent.click(screen.getByTitle('Refresh Now'));
+        answerPlans = () => reply(200, [plan]);
+        fireEvent.click(screen.getByTitle('Refresh Now'));
+        expect(await screen.findByText('plan-1')).toBeInTheDocument();
+        await act(async () => failOld());
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    test('a refresh keeps the alert and the focus on Retry', async () => {
+        mockPlans(() => reply(500, { error: 'timeout' }));
+        await renderSettled();
+        const alert = screen.getByRole('alert');
+        const retry = screen.getByRole('button', { name: 'Retry' });
+        retry.focus();
+        fireEvent.click(retry);
+        expect(screen.queryByText('Loading plans...')).not.toBeInTheDocument();
+        await act(() => new Promise(resolve => setTimeout(resolve, 0)));
+        expect(screen.getByRole('alert')).toBe(alert);
+        expect(retry).toHaveFocus();
+    });
+});

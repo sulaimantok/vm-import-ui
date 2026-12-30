@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { Plus, ChevronRight, Server, Folder, Cloud, HardDrive, ArrowRight, X, Loader, CheckCircle, Cpu, MemoryStick, Trash2, Edit, AlertTriangle, RefreshCw, List, Package, Info, ChevronUp, ChevronDown, Search, Play, Square, RotateCcw, Power, CheckCircle2, HelpCircle, XCircle, Network, Check, Palette, ExternalLink, Copy, Download, Upload, Boxes } from 'lucide-react';
-import { formatBytes, formatDate, formatDuration, slugify, buildVmicPlan, vmImportNameError, destinationVmName, suggestVmName } from './utils';
+import { formatBytes, formatDate, formatDuration, slugify, buildVmicPlan, vmImportNameError, destinationVmName, suggestVmName, readErrorMessage } from './utils';
 
 const getNestedValue = (obj, path) => {
     return path.split('.').reduce((acc, part) => acc && acc[part], obj);
@@ -62,7 +62,7 @@ const SortableHeader = ({ label, sortKey, currentSort, onSort }) => {
 // --- Components ---
 const Header = ({ title, onButtonClick }) => (
     <div className="flex justify-between items-center mb-6 pb-4 border-b border-main">
-        <h1 className="text-2xl font-semibold text-main">{title}</h1>
+        <h1 id="page-title" tabIndex={-1} className="text-2xl font-semibold text-main">{title}</h1>
         {onButtonClick && (
             <button onClick={onButtonClick} className="flex items-center bg-blue-500 hover:bg-blue-600 text-white font-semibold py-2 px-4 rounded-md shadow">
                 <Plus size={20} className="mr-2" />
@@ -71,6 +71,85 @@ const Header = ({ title, onButtonClick }) => (
         )}
     </div>
 );
+
+// Closes only once the server has confirmed the delete; a failure stays in the dialog.
+const DeleteDialog = ({ url, triggerRef, onClose, onRefresh, children }) => {
+    const dialogRef = useRef(null);
+    const cancelRef = useRef(null);
+    const [isDeleting, setIsDeleting] = useState(false);
+    const [error, setError] = useState('');
+
+    useEffect(() => {
+        const trigger = document.activeElement;
+        return () => {
+            triggerRef.current = trigger;
+            trigger?.focus();
+        };
+    }, [triggerRef]);
+
+    // Both buttons are disabled while deleting, so the dialog itself holds the focus then.
+    useEffect(() => {
+        (isDeleting ? dialogRef : cancelRef).current.focus();
+    }, [isDeleting]);
+
+    // A failed delete may still have removed the item, for example when the response was lost.
+    const close = () => {
+        if (error) onRefresh();
+        onClose();
+    };
+
+    // Listens on the document because a click on the backdrop moves focus out of the dialog.
+    useEffect(() => {
+        const handleKeyDown = (e) => {
+            if (e.key === 'Escape' && !isDeleting) close();
+            if (e.key !== 'Tab') return;
+            const stops = [...dialogRef.current.querySelectorAll('button:not(:disabled), [tabindex="0"]')];
+            const leaving = e.shiftKey ? stops[0] : stops[stops.length - 1];
+            if (document.activeElement !== leaving && stops.includes(document.activeElement)) return;
+            e.preventDefault();
+            (e.shiftKey ? stops[stops.length - 1] : stops[0])?.focus();
+        };
+        document.addEventListener('keydown', handleKeyDown);
+        return () => document.removeEventListener('keydown', handleKeyDown);
+    });
+
+    const handleDelete = async () => {
+        setIsDeleting(true);
+        setError('');
+        try {
+            const response = await fetch(url, { method: 'DELETE' });
+            if (!response.ok) {
+                if (response.status === 404) onRefresh();
+                throw new Error(await readErrorMessage(response, 'The server rejected the request'));
+            }
+        } catch (err) {
+            console.error("Failed to delete:", err);
+            setError(err.message);
+            setIsDeleting(false);
+            return;
+        }
+        onRefresh();
+        onClose();
+    };
+
+    return (
+        <div className="fixed inset-0 bg-opacity-50 flex justify-center items-center p-4 z-50">
+            <div ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="delete-dialog-title" className="bg-card rounded-lg shadow-xl p-6 max-w-lg max-h-full overflow-y-auto">
+                <h3 id="delete-dialog-title" className="text-lg font-bold">Confirm Deletion</h3>
+                <p className="my-4">{children}</p>
+                {error && (
+                    <div role="alert" tabIndex={0} className="mb-4 p-3 rounded-md border border-red-400 bg-red-50 text-red-800 text-sm break-words max-h-40 overflow-y-auto">
+                        Delete failed: {error}
+                    </div>
+                )}
+                <div className="flex justify-end space-x-4">
+                    <button ref={cancelRef} onClick={close} disabled={isDeleting} className="btn-secondary disabled:opacity-50">Cancel</button>
+                    <button onClick={handleDelete} disabled={isDeleting} className="bg-red-600 hover:bg-red-700 text-white font-semibold py-2 px-4 rounded-md disabled:opacity-50">{isDeleting ? 'Deleting...' : 'Delete'}</button>
+                </div>
+            </div>
+        </div>
+    );
+};
 
 const getPlanStatus = (plan) => {
     if (plan.status?.importStatus) {
@@ -4986,6 +5065,7 @@ export default function App() {
         return valid.includes(fromQuery) ? fromQuery : (valid.includes(fromHash) ? fromHash : 'plans');
     });
     const [plans, setPlans] = useState([]);
+    const [plansError, setPlansError] = useState('');
     const [sources, setSources] = useState([]);
     const [isLoading, setIsLoading] = useState(true);
 
@@ -5155,17 +5235,6 @@ export default function App() {
         }
     };
 
-    const handleDeleteForkliftProvider = async () => {
-        if (!forkliftProviderToDelete) return;
-        try {
-            await fetch(`/api/v1/forklift/providers/${forkliftProviderToDelete.metadata.namespace}/${forkliftProviderToDelete.metadata.name}`, { method: 'DELETE' });
-            fetchForkliftProviders();
-            setForkliftProviderToDelete(null);
-        } catch (err) {
-            console.error("Failed to delete Forklift provider:", err);
-        }
-    };
-
     const handleEditForkliftProvider = async (provider) => {
         try {
             const response = await fetch(`/api/v1/forklift/providers/${provider.metadata.namespace}/${provider.metadata.name}`);
@@ -5176,17 +5245,6 @@ export default function App() {
         } catch (err) {
             console.error("Failed to fetch Forklift provider details:", err);
             alert(`Error: ${err.message}`);
-        }
-    };
-
-    const handleDeleteForkliftPlan = async () => {
-        if (!forkliftPlanToDelete) return;
-        try {
-            await fetch(`/api/v1/forklift/plans/${forkliftPlanToDelete.metadata.namespace}/${forkliftPlanToDelete.metadata.name}`, { method: 'DELETE' });
-            fetchForkliftPlans();
-            setForkliftPlanToDelete(null);
-        } catch (err) {
-            console.error("Failed to delete Forklift plan:", err);
         }
     };
 
@@ -5231,23 +5289,36 @@ export default function App() {
         }
     };
 
+    // The delete button that got the focus back can disappear with its row in a later refresh.
+    const deleteTrigger = useRef(null);
+    useEffect(() => {
+        const trigger = deleteTrigger.current;
+        if (!trigger || document.activeElement === trigger) return;
+        deleteTrigger.current = null;
+        if (!trigger.isConnected && document.activeElement === document.body) document.getElementById('page-title')?.focus();
+    });
+
+    // Requests can overlap, so an answer older than the one on screen is ignored.
+    const plansRequest = useRef({ sent: 0, shown: 0 });
     const fetchPlans = async () => {
-        setIsLoading(true);
+        const request = ++plansRequest.current.sent;
+        let loaded = [];
+        let error = '';
         try {
             const response = await fetch('/api/v1/plans');
             if (!response.ok) {
-                const errData = await response.json();
-                throw new Error(errData.error || "Failed to fetch plans");
+                throw new Error(await readErrorMessage(response, 'The server rejected the request'));
             }
-            const data = await response.json();
-            setPlans(data || []);
+            loaded = (await response.json()) || [];
         } catch (err) {
             console.error("Failed to fetch plans:", err);
-            // alert(`Error fetching plans: ${err.message}`);
-            setPlans([]); // Ensure plans is an array on error
-        } finally {
-            setIsLoading(false);
+            error = err.message;
         }
+        if (request < plansRequest.current.shown) return;
+        plansRequest.current.shown = request;
+        if (!error) setPlans(loaded);
+        setPlansError(error);
+        setIsLoading(false);
     };
 
     const fetchSources = async () => {
@@ -5317,19 +5388,6 @@ export default function App() {
         }
     };
 
-    const handleDeletePlan = async () => {
-        if (!planToDelete) return;
-        try {
-            await fetch(`/api/v1/plans/${planToDelete.metadata.namespace}/${planToDelete.metadata.name}`, {
-                method: 'DELETE',
-            });
-            fetchPlans(); // Refresh the list
-            setPlanToDelete(null); // Close the modal
-        } catch (err) {
-            console.error("Failed to delete plan:", err);
-        }
-    };
-
     const handleSaveVmicPlan = async (plan, updates) => {
         try {
             const response = await fetch(`/api/v1/plans/${plan.metadata.namespace}/${plan.metadata.name}`, {
@@ -5372,19 +5430,6 @@ export default function App() {
         }
     };
 
-    const handleDeleteSource = async () => {
-        if (!sourceToDelete) return;
-        try {
-            await fetch(`/api/v1/harvester/vmwaresources/${sourceToDelete.metadata.namespace}/${sourceToDelete.metadata.name}`, {
-                method: 'DELETE',
-            });
-            fetchSources();
-            setSourceToDelete(null);
-        } catch (err) {
-            console.error("Failed to delete source:", err);
-        }
-    };
-
     const handleSaveOvaSource = async (payload, isEdit) => {
         const url = isEdit ? `/api/v1/harvester/ovasources/${payload.namespace}/${payload.name}` : '/api/v1/harvester/ovasources';
         const method = isEdit ? 'PUT' : 'POST';
@@ -5405,19 +5450,6 @@ export default function App() {
         } catch (err) {
             console.error(`Failed to save OVA source:`, err);
             alert(`Error saving OVA source: ${err.message}`);
-        }
-    };
-
-    const handleDeleteOvaSource = async () => {
-        if (!ovaSourceToDelete) return;
-        try {
-            await fetch(`/api/v1/harvester/ovasources/${ovaSourceToDelete.metadata.namespace}/${ovaSourceToDelete.metadata.name}`, {
-                method: 'DELETE',
-            });
-            fetchOvaSources();
-            setOvaSourceToDelete(null);
-        } catch (err) {
-            console.error("Failed to delete OVA source:", err);
         }
     };
 
@@ -5586,7 +5618,16 @@ export default function App() {
                         {plansSubTab === 'vmic' ? (
                             <>
                                 <Header title="VM Migration Plans" onButtonClick={() => setPage('createPlan')} />
-                                {isLoading ? <p>Loading plans...</p> : <ResourceTable
+                                {plansError && (
+                                    <div role="alert" className="mb-4 p-3 rounded-md border border-red-400 bg-red-50 text-red-800 text-sm flex items-center justify-between">
+                                        <span className="break-words min-w-0">
+                                            Could not load migration plans: {plansError}
+                                            {plans.length > 0 && ' The list below is from the last successful load.'}
+                                        </span>
+                                        <button onClick={fetchPlans} className="ml-4 shrink-0 font-semibold underline">Retry</button>
+                                    </div>
+                                )}
+                                {isLoading ? <p>Loading plans...</p> : (!plansError || plans.length > 0) && <ResourceTable
                                     plans={sortedPlans}
                                     onViewDetails={handleViewDetails}
                                     onDelete={setPlanToDelete}
@@ -5682,67 +5723,57 @@ export default function App() {
             {showOvaSourceWizard && <OvaSourceWizard onCancel={() => { setShowOvaSourceWizard(false); setOvaSourceToEdit(null); }} onSave={handleSaveOvaSource} source={ovaSourceToEdit} />}
 
             {planToDelete && (
-                <div className="fixed inset-0 bg-opacity-50 flex justify-center items-center p-4 z-50">
-                    <div className="bg-card rounded-lg shadow-xl p-6">
-                        <h3 className="text-lg font-bold">Confirm Deletion</h3>
-                        <p className="my-4">Are you sure you want to delete the plan "{planToDelete.metadata.name}"?</p>
-                        <div className="flex justify-end space-x-4">
-                            <button onClick={() => setPlanToDelete(null)} className="btn-secondary">Cancel</button>
-                            <button onClick={handleDeletePlan} className="bg-red-600 hover:bg-red-700 text-white font-semibold py-2 px-4 rounded-md">Delete</button>
-                        </div>
-                    </div>
-                </div>
+                <DeleteDialog
+                    triggerRef={deleteTrigger}
+                    url={`/api/v1/plans/${planToDelete.metadata.namespace}/${planToDelete.metadata.name}`}
+                    onClose={() => setPlanToDelete(null)}
+                    onRefresh={fetchPlans}
+                >
+                    Are you sure you want to delete the plan "{planToDelete.metadata.name}"?
+                </DeleteDialog>
             )}
             {sourceToDelete && (
-                <div className="fixed inset-0 bg-opacity-50 flex justify-center items-center p-4 z-50">
-                    <div className="bg-card rounded-lg shadow-xl p-6">
-                        <h3 className="text-lg font-bold">Confirm Deletion</h3>
-                        <p className="my-4">Are you sure you want to delete the vCenter source "{sourceToDelete.metadata.name}"? This will also delete the associated credentials secret.</p>
-                        <div className="flex justify-end space-x-4">
-                            <button onClick={() => setSourceToDelete(null)} className="btn-secondary">Cancel</button>
-                            <button onClick={handleDeleteSource} className="bg-red-600 hover:bg-red-700 text-white font-semibold py-2 px-4 rounded-md">Delete</button>
-                        </div>
-                    </div>
-                </div>
+                <DeleteDialog
+                    triggerRef={deleteTrigger}
+                    url={`/api/v1/harvester/vmwaresources/${sourceToDelete.metadata.namespace}/${sourceToDelete.metadata.name}`}
+                    onClose={() => setSourceToDelete(null)}
+                    onRefresh={fetchSources}
+                >
+                    Are you sure you want to delete the vCenter source "{sourceToDelete.metadata.name}"? The credentials secret is also deleted if this UI created it and no other vCenter source, OVA source or Forklift provider uses it.
+                </DeleteDialog>
             )}
             {ovaSourceToDelete && (
-                <div className="fixed inset-0 bg-opacity-50 flex justify-center items-center p-4 z-50">
-                    <div className="bg-card rounded-lg shadow-xl p-6">
-                        <h3 className="text-lg font-bold">Confirm Deletion</h3>
-                        <p className="my-4">Are you sure you want to delete the OVA source "{ovaSourceToDelete.metadata.name}"? This will also delete the associated credentials secret.</p>
-                        <div className="flex justify-end space-x-4">
-                            <button onClick={() => setOvaSourceToDelete(null)} className="btn-secondary">Cancel</button>
-                            <button onClick={handleDeleteOvaSource} className="bg-red-600 hover:bg-red-700 text-white font-semibold py-2 px-4 rounded-md">Delete</button>
-                        </div>
-                    </div>
-                </div>
+                <DeleteDialog
+                    triggerRef={deleteTrigger}
+                    url={`/api/v1/harvester/ovasources/${ovaSourceToDelete.metadata.namespace}/${ovaSourceToDelete.metadata.name}`}
+                    onClose={() => setOvaSourceToDelete(null)}
+                    onRefresh={fetchOvaSources}
+                >
+                    Are you sure you want to delete the OVA source "{ovaSourceToDelete.metadata.name}"? The credentials secret is also deleted if this UI created it and no other vCenter source, OVA source or Forklift provider uses it.
+                </DeleteDialog>
             )}
 
             {/* Forklift Modals */}
             {showForkliftProviderWizard && <ForkliftProviderWizard onCancel={() => { setShowForkliftProviderWizard(false); setForkliftProviderToEdit(null); }} onSave={handleSaveForkliftProvider} source={forkliftProviderToEdit} defaultNamespace={forkliftNamespace} defaultProviderType={forkliftWizardDefaultType} />}
             {forkliftProviderToDelete && (
-                <div className="fixed inset-0 bg-opacity-50 flex justify-center items-center p-4 z-50">
-                    <div className="bg-card rounded-lg shadow-xl p-6">
-                        <h3 className="text-lg font-bold">Confirm Deletion</h3>
-                        <p className="my-4">Are you sure you want to delete the Forklift provider "{forkliftProviderToDelete.metadata.name}"? This will also delete the associated credentials secret.</p>
-                        <div className="flex justify-end space-x-4">
-                            <button onClick={() => setForkliftProviderToDelete(null)} className="btn-secondary">Cancel</button>
-                            <button onClick={handleDeleteForkliftProvider} className="bg-red-600 hover:bg-red-700 text-white font-semibold py-2 px-4 rounded-md">Delete</button>
-                        </div>
-                    </div>
-                </div>
+                <DeleteDialog
+                    triggerRef={deleteTrigger}
+                    url={`/api/v1/forklift/providers/${forkliftProviderToDelete.metadata.namespace}/${forkliftProviderToDelete.metadata.name}`}
+                    onClose={() => setForkliftProviderToDelete(null)}
+                    onRefresh={fetchForkliftProviders}
+                >
+                    Are you sure you want to delete the Forklift provider "{forkliftProviderToDelete.metadata.name}"? The credentials secret is also deleted if this UI created it and no other vCenter source, OVA source or Forklift provider uses it.
+                </DeleteDialog>
             )}
             {forkliftPlanToDelete && (
-                <div className="fixed inset-0 bg-opacity-50 flex justify-center items-center p-4 z-50">
-                    <div className="bg-card rounded-lg shadow-xl p-6">
-                        <h3 className="text-lg font-bold">Confirm Deletion</h3>
-                        <p className="my-4">Are you sure you want to delete the Forklift plan "{forkliftPlanToDelete.metadata.name}"? This will also delete the associated NetworkMap and StorageMap.</p>
-                        <div className="flex justify-end space-x-4">
-                            <button onClick={() => setForkliftPlanToDelete(null)} className="btn-secondary">Cancel</button>
-                            <button onClick={handleDeleteForkliftPlan} className="bg-red-600 hover:bg-red-700 text-white font-semibold py-2 px-4 rounded-md">Delete</button>
-                        </div>
-                    </div>
-                </div>
+                <DeleteDialog
+                    triggerRef={deleteTrigger}
+                    url={`/api/v1/forklift/plans/${forkliftPlanToDelete.metadata.namespace}/${forkliftPlanToDelete.metadata.name}`}
+                    onClose={() => setForkliftPlanToDelete(null)}
+                    onRefresh={fetchForkliftPlans}
+                >
+                    Are you sure you want to delete the Forklift plan "{forkliftPlanToDelete.metadata.name}"? This will also delete its finished Migrations, NetworkMap and StorageMap.
+                </DeleteDialog>
             )}
         </div>
     );

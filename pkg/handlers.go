@@ -13,6 +13,7 @@ import (
 	"github.com/gorilla/mux"
 	log "github.com/sirupsen/logrus"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -98,6 +99,23 @@ func respondWithJSON(w http.ResponseWriter, code int, payload interface{}) {
 // Helper to respond with a JSON error
 func respondWithError(w http.ResponseWriter, code int, message string) {
 	respondWithJSON(w, code, map[string]string{"error": message})
+}
+
+// deleteErrorStatus returns 404 when the object is already gone, so the UI can refresh its list.
+func deleteErrorStatus(err error) int {
+	if apierrors.IsNotFound(err) {
+		return http.StatusNotFound
+	}
+	return http.StatusInternalServerError
+}
+
+// respondWithDeleteError reports a failed deleteExactly. A conflict means that another object now has the name.
+func respondWithDeleteError(w http.ResponseWriter, kind string, err error) {
+	if apierrors.IsConflict(err) {
+		respondWithError(w, http.StatusConflict, kind+" not deleted: it was replaced by a new one with the same name. Check the new one before deleting it.")
+		return
+	}
+	respondWithError(w, deleteErrorStatus(err), "Failed to delete "+kind+": "+err.Error())
 }
 
 // getNestedStringOrWarn extracts a nested string from an unstructured object.
@@ -271,7 +289,7 @@ func DeletePlanHandler(clients *K8sClients) http.HandlerFunc {
 		log.Infof("Deleting VirtualMachineImport CR: %s in namespace %s", name, namespace)
 		err := clients.Dynamic.Resource(vmiGVR).Namespace(namespace).Delete(context.TODO(), name, metav1.DeleteOptions{})
 		if err != nil {
-			respondWithError(w, http.StatusInternalServerError, err.Error())
+			respondWithError(w, deleteErrorStatus(err), err.Error())
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -435,6 +453,7 @@ func CreateVmwareSourceHandler(clients *K8sClients) http.HandlerFunc {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      secretName,
 				Namespace: payload.Namespace,
+				Labels:    map[string]string{exportLabelManagedBy: exportManagedByValue},
 			},
 			StringData: map[string]string{
 				"username": payload.Username,
@@ -588,26 +607,19 @@ func DeleteVmwareSourceHandler(clients *K8sClients) http.HandlerFunc {
 		// 1. Get the VmwareSource to find the associated secret
 		sourceObj, err := clients.Dynamic.Resource(vmwareSourceGVR).Namespace(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 		if err != nil {
-			respondWithError(w, http.StatusInternalServerError, "Failed to get VmwareSource: "+err.Error())
+			respondWithError(w, deleteErrorStatus(err), "Failed to get VmwareSource: "+err.Error())
 			return
 		}
-		secretName, _ := getNestedStringOrWarn(sourceObj.Object, "spec", "credentials", "name")
 
 		// 2. Delete the VmwareSource
-		err = clients.Dynamic.Resource(vmwareSourceGVR).Namespace(namespace).Delete(context.TODO(), name, metav1.DeleteOptions{})
+		err = clients.Dynamic.Resource(vmwareSourceGVR).Namespace(namespace).Delete(context.TODO(), name, deleteExactly(sourceObj.GetUID()))
 		if err != nil {
-			respondWithError(w, http.StatusInternalServerError, "Failed to delete VmwareSource: "+err.Error())
+			respondWithDeleteError(w, "VmwareSource", err)
 			return
 		}
 
 		// 3. Delete the associated Secret
-		if secretName != "" {
-			err = clients.Clientset.CoreV1().Secrets(namespace).Delete(context.TODO(), secretName, metav1.DeleteOptions{})
-			if err != nil {
-				// Log the error but don't fail the request, as the primary resource was deleted.
-				log.Warnf("Failed to delete associated secret %s/%s: %v", namespace, secretName, err)
-			}
-		}
+		deleteSourceSecret(clients, vmwareSourceGVR, sourceObj, name+"-credentials")
 
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -866,6 +878,7 @@ func CreateOvaSourceHandler(clients *K8sClients) http.HandlerFunc {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      secretName,
 				Namespace: payload.Namespace,
+				Labels:    map[string]string{exportLabelManagedBy: exportManagedByValue},
 			},
 			StringData: map[string]string{
 				"username": payload.Username,
@@ -1019,23 +1032,17 @@ func DeleteOvaSourceHandler(clients *K8sClients) http.HandlerFunc {
 
 		sourceObj, err := clients.Dynamic.Resource(ovaSourceGVR).Namespace(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 		if err != nil {
-			respondWithError(w, http.StatusInternalServerError, "Failed to get OvaSource: "+err.Error())
+			respondWithError(w, deleteErrorStatus(err), "Failed to get OvaSource: "+err.Error())
 			return
 		}
-		secretName, _ := getNestedStringOrWarn(sourceObj.Object, "spec", "credentials", "name")
 
-		err = clients.Dynamic.Resource(ovaSourceGVR).Namespace(namespace).Delete(context.TODO(), name, metav1.DeleteOptions{})
+		err = clients.Dynamic.Resource(ovaSourceGVR).Namespace(namespace).Delete(context.TODO(), name, deleteExactly(sourceObj.GetUID()))
 		if err != nil {
-			respondWithError(w, http.StatusInternalServerError, "Failed to delete OvaSource: "+err.Error())
+			respondWithDeleteError(w, "OvaSource", err)
 			return
 		}
 
-		if secretName != "" {
-			err = clients.Clientset.CoreV1().Secrets(namespace).Delete(context.TODO(), secretName, metav1.DeleteOptions{})
-			if err != nil {
-				log.Warnf("Failed to delete associated secret %s/%s: %v", namespace, secretName, err)
-			}
-		}
+		deleteSourceSecret(clients, ovaSourceGVR, sourceObj, name+"-ova-credentials")
 
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -1348,6 +1355,7 @@ func CreateForkliftProviderHandler(clients *K8sClients) http.HandlerFunc {
 				Labels: map[string]string{
 					"createdForProviderType": providerType,
 					"createdForResourceType": "providers",
+					exportLabelManagedBy:     exportManagedByValue,
 				},
 			},
 			Type:       v1.SecretTypeOpaque,
@@ -1561,23 +1569,17 @@ func DeleteForkliftProviderHandler(clients *K8sClients) http.HandlerFunc {
 
 		providerObj, err := clients.Dynamic.Resource(forkliftProviderGVR).Namespace(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 		if err != nil {
-			respondWithError(w, http.StatusInternalServerError, "Failed to get Forklift Provider: "+err.Error())
+			respondWithError(w, deleteErrorStatus(err), "Failed to get Forklift Provider: "+err.Error())
 			return
 		}
-		secretName, _ := getNestedStringOrWarn(providerObj.Object, "spec", "secret", "name")
 
-		err = clients.Dynamic.Resource(forkliftProviderGVR).Namespace(namespace).Delete(context.TODO(), name, metav1.DeleteOptions{})
+		err = clients.Dynamic.Resource(forkliftProviderGVR).Namespace(namespace).Delete(context.TODO(), name, deleteExactly(providerObj.GetUID()))
 		if err != nil {
-			respondWithError(w, http.StatusInternalServerError, "Failed to delete Forklift Provider: "+err.Error())
+			respondWithDeleteError(w, "Forklift Provider", err)
 			return
 		}
 
-		if secretName != "" {
-			err = clients.Clientset.CoreV1().Secrets(namespace).Delete(context.TODO(), secretName, metav1.DeleteOptions{})
-			if err != nil {
-				log.Warnf("Failed to delete associated Forklift secret %s/%s: %v", namespace, secretName, err)
-			}
-		}
+		deleteSourceSecret(clients, forkliftProviderGVR, providerObj, name+"-secret")
 
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -1908,7 +1910,8 @@ func CreateForkliftPlanHandler(clients *K8sClients) http.HandlerFunc {
 	}
 }
 
-// DeleteForkliftPlanHandler deletes a Forklift Plan and its associated NetworkMap/StorageMap
+// DeleteForkliftPlanHandler deletes a Forklift Plan with its Migrations, NetworkMap and
+// StorageMap. It refuses while a Migration is unfinished, because deleting would cancel it.
 func DeleteForkliftPlanHandler(clients *K8sClients) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		vars := mux.Vars(r)
@@ -1918,28 +1921,47 @@ func DeleteForkliftPlanHandler(clients *K8sClients) http.HandlerFunc {
 		// Get the plan to find associated maps
 		planObj, err := clients.Dynamic.Resource(forkliftPlanGVR).Namespace(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 		if err != nil {
-			respondWithError(w, http.StatusInternalServerError, "Failed to get Forklift Plan: "+err.Error())
+			respondWithError(w, deleteErrorStatus(err), "Failed to get Forklift Plan: "+err.Error())
 			return
 		}
 
 		networkMapName, _ := getNestedStringOrWarn(planObj.Object, "spec", "map", "network", "name")
 		storageMapName, _ := getNestedStringOrWarn(planObj.Object, "spec", "map", "storage", "name")
 
-		// Delete the Plan
-		err = clients.Dynamic.Resource(forkliftPlanGVR).Namespace(namespace).Delete(context.TODO(), name, metav1.DeleteOptions{})
+		migrations, err := migrationsForPlan(clients, namespace, name)
 		if err != nil {
-			respondWithError(w, http.StatusInternalServerError, "Failed to delete Forklift Plan: "+err.Error())
+			respondWithError(w, http.StatusInternalServerError, "Plan not deleted, failed to check its Migrations: "+err.Error())
+			return
+		}
+		for _, m := range migrations {
+			if !migrationFinished(m) {
+				respondWithError(w, http.StatusConflict, fmt.Sprintf(
+					"Migration %s/%s has not finished. Wait for it to finish, or delete that Migration first.", m.GetNamespace(), m.GetName()))
+				return
+			}
+		}
+
+		// Delete the Plan
+		err = clients.Dynamic.Resource(forkliftPlanGVR).Namespace(namespace).Delete(context.TODO(), name, deleteExactly(planObj.GetUID()))
+		if err != nil {
+			respondWithDeleteError(w, "Forklift Plan", err)
 			return
 		}
 
-		// Cleanup NetworkMap and StorageMap (best-effort)
+		// The rest is best-effort: the Plan is gone, so failures are only logged.
+		// Forklift before v2.9 sets no ownerReference on Migrations, so delete them here.
+		for _, m := range migrations {
+			if delErr := clients.Dynamic.Resource(forkliftMigrationGVR).Namespace(m.GetNamespace()).Delete(context.TODO(), m.GetName(), deleteExactly(m.GetUID())); delErr != nil && !apierrors.IsNotFound(delErr) {
+				log.Warnf("Failed to delete Migration %s/%s: %v", m.GetNamespace(), m.GetName(), delErr)
+			}
+		}
 		if networkMapName != "" {
-			if delErr := clients.Dynamic.Resource(forkliftNetworkMapGVR).Namespace(namespace).Delete(context.TODO(), networkMapName, metav1.DeleteOptions{}); delErr != nil {
+			if delErr := clients.Dynamic.Resource(forkliftNetworkMapGVR).Namespace(namespace).Delete(context.TODO(), networkMapName, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
 				log.Warnf("Failed to delete associated NetworkMap %s/%s: %v", namespace, networkMapName, delErr)
 			}
 		}
 		if storageMapName != "" {
-			if delErr := clients.Dynamic.Resource(forkliftStorageMapGVR).Namespace(namespace).Delete(context.TODO(), storageMapName, metav1.DeleteOptions{}); delErr != nil {
+			if delErr := clients.Dynamic.Resource(forkliftStorageMapGVR).Namespace(namespace).Delete(context.TODO(), storageMapName, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
 				log.Warnf("Failed to delete associated StorageMap %s/%s: %v", namespace, storageMapName, delErr)
 			}
 		}

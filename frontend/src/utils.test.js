@@ -1,7 +1,7 @@
 // frontend/src/utils.test.js
 import fs from 'fs';
 import path from 'path';
-import { formatBytes, formatDate, formatDuration, slugify, buildVmicPlan, extractVms, vmImportNameError, destinationVmName, suggestVmName } from './utils';
+import { formatBytes, formatDate, formatDuration, slugify, buildVmicPlan, extractVms, vmImportNameError, destinationVmName, suggestVmName, readErrorMessage } from './utils';
 
 describe('formatBytes', () => {
     test('returns "0 Bytes" for 0', () => {
@@ -397,5 +397,26 @@ describe('support-bundle inventory replay', () => {
                 });
             });
         });
+    });
+});
+
+describe('readErrorMessage', () => {
+    const response = (body) => ({ status: 502, text: () => Promise.resolve(body) });
+
+    test.each([
+        ['the backend error', '{"error":"plans is forbidden"}', 'plans is forbidden'],
+        ['a short plain-text body', 'upstream timeout\n', 'upstream timeout'],
+        ['the fallback for an HTML page', '<html><body>Bad Gateway</body></html>', 'Failed (HTTP 502)'],
+        ['the fallback for an empty body', '', 'Failed (HTTP 502)'],
+        ['a long backend error cut short', JSON.stringify({ error: 'x'.repeat(5000) }), `${'x'.repeat(500)}...`],
+        ['a long plain-text body cut short', 'x'.repeat(5000), `${'x'.repeat(500)}...`],
+        ['the fallback for JSON without an error', '{"message":"x"}', 'Failed (HTTP 502)'],
+    ])('returns %s', async (_, body, expected) => {
+        expect(await readErrorMessage(response(body), 'Failed')).toBe(expected);
+    });
+
+    test('returns the fallback when the body cannot be read', async () => {
+        const broken = { status: 500, text: () => Promise.reject(new Error('aborted')) };
+        expect(await readErrorMessage(broken, 'Failed')).toBe('Failed (HTTP 500)');
     });
 });

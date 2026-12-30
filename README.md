@@ -50,7 +50,7 @@ Both engines are available from the same wizard. Select the one that best fits y
   - **Migration**: per-VM progress bars and phase tracking
   - **Conditions**: full condition list with timestamps
   - **Debug**: aggregated logs from Forklift controller and virt-v2v worker pods
-- **Full lifecycle**: run, cancel, delete migration; delete plan with cleanup of NetworkMap + StorageMap
+- **Full lifecycle**: run, cancel, delete migration; delete plan with cleanup of its finished Migrations, NetworkMap + StorageMap (refused while a migration is unfinished)
 - **YAML view** for Plans, NetworkMaps, StorageMaps, and Migration CRs
 
 ### VM Export (Harvester → OVA)

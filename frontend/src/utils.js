@@ -170,3 +170,19 @@ export const extractVms = (node) => {
     }
     return vms;
 };
+
+const MAX_ERROR_LENGTH = 500;
+
+// Message for a failed API response, cut to a readable length. The backend sends {"error": "..."}; a proxy
+// in front of it may send an HTML page, which is replaced by the fallback.
+export const readErrorMessage = async (response, fallback) => {
+    const withStatus = `${fallback} (HTTP ${response.status})`;
+    const shorten = (message) => message.length > MAX_ERROR_LENGTH ? `${message.slice(0, MAX_ERROR_LENGTH)}...` : message;
+    const text = (await response.text().catch(() => '')).trim();
+    try {
+        const { error } = JSON.parse(text);
+        return typeof error === 'string' && error ? shorten(error) : withStatus;
+    } catch {
+        return text && !text.startsWith('<') ? shorten(text) : withStatus;
+    }
+};
